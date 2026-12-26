@@ -2518,21 +2518,35 @@ private fun TaskbarFreeformControlPill(
 ) {
     val colors = ArenaTheme.colors
     val dimens = ArenaTheme.dimens
+    val density = LocalDensity.current
     var showMenu by remember { mutableStateOf(false) }
 
-    GlassPanel(
-        modifier = Modifier.fillMaxSize().alpha(window.opacity).testTag("taskbar_freeform_pill_${window.packageName}"),
-        shape = ArenaTheme.shapes.pillShape,
-        softShadowElevation = 10.dp
+    val pillWidthDp = with(density) { window.boundsWidth.toDp().coerceIn(220.dp, 440.dp) }
+
+    Column(
+        modifier = Modifier
+            .width(pillWidthDp)
+            .alpha(window.opacity)
+            .testTag("taskbar_freeform_pill_${window.packageName}")
     ) {
-        Box(modifier = Modifier.fillMaxSize()) {
+        GlassPanel(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(34.dp),
+            shape = ArenaTheme.shapes.pillShape,
+            softShadowElevation = 10.dp
+        ) {
             Row(
-                modifier = Modifier.fillMaxSize().padding(horizontal = 4.dp),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 Box(
-                    modifier = Modifier.weight(1f).fillMaxHeight()
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
                         .pointerInput(window.id) {
                             detectDragGestures { change, dragAmount ->
                                 change.consume()
@@ -2540,9 +2554,13 @@ private fun TaskbarFreeformControlPill(
                             }
                         }
                         .clickable { showMenu = !showMenu },
-                    contentAlignment = Alignment.Center
+                    contentAlignment = Alignment.CenterStart
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                    Row(
+                        modifier = Modifier.padding(start = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp)
+                    ) {
                         AppIconAvatar(packageName = window.packageName, contentDescription = window.title, size = 20.dp)
                         Text(window.title, style = MaterialTheme.typography.labelSmall, color = colors.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
@@ -2560,26 +2578,29 @@ private fun TaskbarFreeformControlPill(
                     Icon(Icons.Default.Close, contentDescription = "Close", tint = colors.textPrimary, modifier = Modifier.size(16.dp))
                 }
             }
-            AnimatedVisibility(
-                visible = showMenu,
-                enter = fadeIn(tween(140)) + scaleIn(initialScale = 0.92f),
-                exit = fadeOut(tween(110)) + scaleOut(targetScale = 0.92f),
-                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 38.dp).zIndex(20f)
-            ) {
-                GlassPanel(modifier = Modifier.width(228.dp), shape = ArenaTheme.shapes.sheetShape, softShadowElevation = 14.dp) {
-                    Column(modifier = Modifier.padding(vertical = dimens.xs)) {
-                        VdMenuItem(Icons.Default.OpenInNew, "Switch to virtual display") { showMenu = false; onSwitchToVirtualDisplay() }
-                        VdMenuItem(Icons.Default.CenterFocusStrong, "Focus app") { showMenu = false; onFocusRealApp() }
-                        GlassInsetDivider()
-                        Column(modifier = Modifier.padding(horizontal = dimens.md, vertical = 4.dp)) {
-                            Text("Transparency ${(window.opacity * 100).toInt()}%", style = MaterialTheme.typography.labelSmall, color = colors.textSecondary)
-                            Slider(value = window.opacity, onValueChange = onOpacityChange, valueRange = 0.45f..1.0f)
-                        }
-                        Row(modifier = Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = dimens.sm, vertical = 2.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            listOf(SnapPreset.PHONE_SIZE, SnapPreset.STANDARD, SnapPreset.LARGE, SnapPreset.MAXIMIZED, SnapPreset.LEFT_HALF, SnapPreset.RIGHT_HALF).forEach { preset ->
-                                Box(modifier = Modifier.clip(ArenaTheme.shapes.chipShape).clickable { showMenu = false; onSnapPreset(preset) }) {
-                                    ArenaChipTag(text = preset.label.substringBefore(" ("))
-                                }
+        }
+        AnimatedVisibility(
+            visible = showMenu,
+            enter = fadeIn(tween(140)) + scaleIn(initialScale = 0.92f),
+            exit = fadeOut(tween(110)) + scaleOut(targetScale = 0.92f),
+            modifier = Modifier
+                .align(Alignment.End)
+                .padding(top = 4.dp)
+                .zIndex(20f)
+        ) {
+            GlassPanel(modifier = Modifier.width(228.dp), shape = ArenaTheme.shapes.sheetShape, softShadowElevation = 14.dp) {
+                Column(modifier = Modifier.padding(vertical = dimens.xs)) {
+                    VdMenuItem(Icons.Default.OpenInNew, "Switch to virtual display") { showMenu = false; onSwitchToVirtualDisplay() }
+                    VdMenuItem(Icons.Default.CenterFocusStrong, "Focus app") { showMenu = false; onFocusRealApp() }
+                    GlassInsetDivider()
+                    Column(modifier = Modifier.padding(horizontal = dimens.md, vertical = 4.dp)) {
+                        Text("Transparency ${(window.opacity * 100).toInt()}%", style = MaterialTheme.typography.labelSmall, color = colors.textSecondary)
+                        Slider(value = window.opacity, onValueChange = onOpacityChange, valueRange = 0.45f..1.0f)
+                    }
+                    Row(modifier = Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = dimens.sm, vertical = 2.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(SnapPreset.PHONE_SIZE, SnapPreset.STANDARD, SnapPreset.LARGE, SnapPreset.MAXIMIZED, SnapPreset.LEFT_HALF, SnapPreset.RIGHT_HALF).forEach { preset ->
+                            Box(modifier = Modifier.clip(ArenaTheme.shapes.chipShape).clickable { showMenu = false; onSnapPreset(preset) }) {
+                                ArenaChipTag(text = preset.label.substringBefore(" ("))
                             }
                         }
                     }

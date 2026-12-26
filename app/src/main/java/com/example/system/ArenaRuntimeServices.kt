@@ -235,6 +235,39 @@ private class ActiveVirtualDisplayHolder(
     var appliedHeight: Int = heightPx
 )
 
+internal data class ParsedDisplayTask(
+    val taskId: Int,
+    val displayId: Int,
+    val isFreeform: Boolean
+)
+
+/**
+ * Parses `dumpsys activity activities | grep -F -e 'Display #' -e 'Task{'` output into tasks
+ * tagged with their enclosing `Display #<id>` (or `-1` if no display header appeared first).
+ */
+internal fun parseDisplayTasks(dumpOutput: String, packageName: String): List<ParsedDisplayTask> {
+    val displayRegex = Regex("""Display #(\d+)""")
+    val pkgRegex = Regex("""[:=]${Regex.escape(packageName)}[\s}/]""")
+    val idRegex = Regex("""#(\d+)""")
+    var currentDisplayId = -1
+    val results = mutableListOf<ParsedDisplayTask>()
+    for (line in dumpOutput.lineSequence()) {
+        val displayMatch = displayRegex.find(line)
+        if (displayMatch != null && !line.contains("Task{")) {
+            currentDisplayId = displayMatch.groupValues[1].toIntOrNull() ?: currentDisplayId
+            continue
+        }
+        if (!line.contains("Task{") || !pkgRegex.containsMatchIn(line)) continue
+        val taskId = idRegex.find(line)?.groupValues?.get(1)?.toIntOrNull() ?: continue
+        results += ParsedDisplayTask(
+            taskId = taskId,
+            displayId = currentDisplayId,
+            isFreeform = line.contains("mode=freeform")
+        )
+    }
+    return results
+}
+
 class FloatingWindowController(
     private val context: Context,
     private val backend: PrivilegedBackend,
@@ -803,13 +836,41 @@ class FloatingWindowController(
         if (win.windowMode == targetMode) return
 
         if (targetMode == FloatingWindowMode.TASKBAR_FREEFORM) {
+            val oldDisplayId = virtualDisplays[win.id]?.virtualDisplay?.display?.displayId ?: win.virtualDisplayId
+            val safeRect = clampBoundsForFreeform(
+                Rect(
+                    win.boundsLeft,
+                    win.boundsTop,
+                    win.boundsLeft + win.boundsWidth,
+                    win.boundsTop + win.boundsHeight
+                )
+            )
+            // Stop stale resize workers/cache before tearing down the virtual display so nothing races
+            // against a task ID from the secondary display.
+            stopResizeWorker(win.packageName)
+            vdResizeJobs.remove(win.id)?.cancel()
+
+            // With Force desktop mode on, Android runs apps on secondary displays as freeform tasks.
+            // Removing the task on the virtual display *before* releasing the display prevents WindowManager
+            // from abruptly reparenting a stale VD-configured freeform task onto display 0.
+            if (backend.state.value == ShizukuConnectionState.READY_BOUND && oldDisplayId > 0) {
+                removeTasksOnVirtualDisplay(win.packageName, oldDisplayId)
+                delay(120L)
+            }
+
             releaseVirtualDisplayForSession(win.id)
+
             _openWindows.value = _openWindows.value.map {
                 if (it.id == win.id) {
                     it.copy(
                         windowMode = FloatingWindowMode.TASKBAR_FREEFORM,
+                        taskId = -1,
                         virtualDisplayId = -1,
                         virtualDisplayStatus = "",
+                        boundsLeft = safeRect.left,
+                        boundsTop = safeRect.top,
+                        boundsWidth = safeRect.width(),
+                        boundsHeight = safeRect.height(),
                         isMinimized = false,
                         launchMethod = FreeformLaunchMethod.IN_PROCESS_ACTIVITY_OPTIONS
                     )
@@ -818,13 +879,29 @@ class FloatingWindowController(
                 }
             }
             val updated = _openWindows.value.firstOrNull { it.id == win.id } ?: return
-            bringExistingWindowToFront(updated)
+            persistAppBounds(updated.packageName, updated.title, updated.preset, safeRect)
+
+            val (freeformSupported, _) = refreshFreeformState()
+            if (!freeformSupported && backend.state.value == ShizukuConnectionState.READY_BOUND) {
+                setupFreeformSupport()
+            }
+
+            relaunchOnPrimaryFreeform(updated, safeRect)
             _statusBanner.value = "Switched ${win.title} to Taskbar Style (Native Freeform)"
         } else {
+            if (DesktopModeDetector.isDesktopModeOn(context)) {
+                // Keep mode switching consistent with launchFloatingApp: Force desktop mode makes
+                // Android run secondary-display apps as nested freeform windows.
+                _statusBanner.value =
+                    "Virtual display is disabled while Force desktop mode is on. Turn it off in Developer options."
+                return
+            }
+            stopResizeWorker(win.packageName)
             _openWindows.value = _openWindows.value.map {
                 if (it.id == win.id) {
                     it.copy(
                         windowMode = FloatingWindowMode.VIRTUAL_DISPLAY,
+                        taskId = -1,
                         isMinimized = false,
                         virtualDisplayStatus = "Creating VirtualDisplay surface...",
                         launchMethod = FreeformLaunchMethod.VIRTUAL_DISPLAY_CONTAINER
@@ -835,6 +912,89 @@ class FloatingWindowController(
             }
             _statusBanner.value = "Switched ${win.title} to Virtual Display Container"
         }
+    }
+
+    private fun clampBoundsForFreeform(rect: Rect): Rect {
+        val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val metrics = wm.currentWindowMetrics
+        val winBounds = metrics.bounds
+        val insets = metrics.windowInsets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars())
+        val density = context.resources.displayMetrics.density
+        fun dp(v: Int): Int = (v * density).toInt()
+
+        val dw = winBounds.width().coerceAtLeast(dp(640))
+        val dh = winBounds.height().coerceAtLeast(dp(360))
+        val topBar = (insets.top + dp(38)).coerceAtLeast(dp(44))
+        val maxH = (dh - topBar - dp(8)).coerceAtLeast(dp(160))
+        val w = rect.width().coerceIn(dp(240), dw)
+        val h = rect.height().coerceIn(dp(160), maxH)
+        val l = rect.left.coerceIn(0, (dw - w).coerceAtLeast(0))
+        val t = rect.top.coerceIn(topBar, (dh - h - dp(8)).coerceAtLeast(topBar))
+        return Rect(l, t, l + w, t + h)
+    }
+
+    private suspend fun removeTasksOnVirtualDisplay(packageName: String, displayId: Int) {
+        val dump = backend.runShell("dumpsys activity activities | grep -F -e 'Display #' -e 'Task{'")
+        val tasksOnDisplay = parseDisplayTasks(dump.output, packageName)
+            .filter { it.displayId == displayId }
+        var removedCleanly = false
+        if (tasksOnDisplay.isNotEmpty()) {
+            removedCleanly = true
+            for (task in tasksOnDisplay) {
+                val res = backend.runShell(
+                    "cmd activity task remove ${task.taskId} 2>&1 || am task remove ${task.taskId} 2>&1"
+                )
+                if (!res.isSuccess ||
+                    res.output.contains("Error", ignoreCase = true) ||
+                    res.output.contains("Exception", ignoreCase = true)
+                ) {
+                    removedCleanly = false
+                }
+            }
+        }
+        if (!removedCleanly) {
+            // If dumpsys didn't expose Display #<id> or task removal failed, force-stop so no
+            // broken VD-sized freeform task survives to be reparented onto display 0.
+            backend.runShell("am force-stop $packageName 2>/dev/null || true")
+        }
+    }
+
+    private suspend fun relaunchOnPrimaryFreeform(session: FloatingWindowSession, rect: Rect) {
+        if (backend.state.value == ShizukuConnectionState.READY_BOUND) {
+            val compStr = session.componentShortName.ifBlank {
+                resolveLauncherActivity(session.packageName)?.first?.flattenToShortString().orEmpty()
+            }
+            if (compStr.isNotBlank()) {
+                val startRes = backend.runShell("am start --display 0 --windowingMode 5 -n $compStr")
+                if (startRes.isSuccess &&
+                    !startRes.output.contains("Error", ignoreCase = true) &&
+                    !startRes.output.contains("Exception", ignoreCase = true)
+                ) {
+                    val resolvedTaskId = findAndResizeTaskViaShizuku(
+                        packageName = session.packageName,
+                        rect = rect,
+                        preferredDisplayId = 0
+                    )
+                    if (resolvedTaskId > 0) {
+                        setSessionTaskId(session.packageName, resolvedTaskId)
+                        _openWindows.update { list ->
+                            list.map {
+                                if (it.id == session.id) {
+                                    it.copy(
+                                        isFreeformMode5 = true,
+                                        launchMethod = FreeformLaunchMethod.SHIZUKU_SHELL_AM_START
+                                    )
+                                } else {
+                                    it
+                                }
+                            }
+                        }
+                    }
+                    return
+                }
+            }
+        }
+        bringExistingWindowToFront(session.copy(taskId = -1))
     }
 
     /**
@@ -954,6 +1114,7 @@ class FloatingWindowController(
     private fun releaseVirtualDisplayForSession(sessionId: String) {
         vdResizeJobs.remove(sessionId)?.cancel()
         val holder = virtualDisplays.remove(sessionId) ?: return
+        runCatching { holder.virtualDisplay.surface = null }
         runCatching { holder.virtualDisplay.release() }
         runCatching { holder.surface.release() }
     }
@@ -1101,9 +1262,20 @@ class FloatingWindowController(
             session.boundsTop + session.boundsHeight
         )
         if (backend.state.value == ShizukuConnectionState.READY_BOUND && session.componentShortName.isNotBlank()) {
-            enqueueTaskResize(session.packageName, rect)
-            backend.runShell("am start --windowingMode 5 -n ${session.componentShortName}")
-            enqueueTaskResize(session.packageName, rect)
+            backend.runShell("am start --display 0 --windowingMode 5 -n ${session.componentShortName}")
+            val cached = taskIdCache[session.packageName]
+            if (cached != null && cached > 0) {
+                enqueueTaskResize(session.packageName, rect)
+            } else {
+                val resolvedTaskId = findAndResizeTaskViaShizuku(
+                    packageName = session.packageName,
+                    rect = rect,
+                    preferredDisplayId = 0
+                )
+                if (resolvedTaskId > 0) {
+                    setSessionTaskId(session.packageName, resolvedTaskId)
+                }
+            }
             return
         }
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
@@ -1119,6 +1291,7 @@ class FloatingWindowController(
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
             }
             val options = ActivityOptions.makeBasic()
+            options.setLaunchDisplayId(0)
             runCatching {
                 val m = ActivityOptions::class.java.getMethod("setLaunchWindowingMode", Int::class.javaPrimitiveType)
                 m.isAccessible = true
@@ -1136,25 +1309,26 @@ class FloatingWindowController(
 
     /**
      * Finds the freeform task of [packageName] from `dumpsys activity activities`.
-     * Matches the package exactly, prefers a task that is in freeform mode, then the newest task id.
+     * Matches the package exactly, prefers [preferredDisplayId] (default display 0),
+     * then a task that is in freeform mode, then the newest task id.
      * Retries because the task does not exist yet right after startActivity().
      */
-    private suspend fun resolveTaskId(packageName: String, attempts: Int = 1, intervalMs: Long = 0L): Int {
+    private suspend fun resolveTaskId(
+        packageName: String,
+        attempts: Int = 1,
+        intervalMs: Long = 0L,
+        preferredDisplayId: Int = 0
+    ): Int {
         if (backend.state.value != ShizukuConnectionState.READY_BOUND) return -1
-        val pkgRegex = Regex("""[:=]${Regex.escape(packageName)}[\s}]""")
-        val idRegex = Regex("""#(\d+)""")
         repeat(attempts.coerceAtLeast(1)) { attempt ->
-            val dump = backend.runShell("dumpsys activity activities | grep -F 'Task{' | grep -F '$packageName'")
-            val candidates = dump.output.lineSequence()
-                .filter { it.contains("Task{") && pkgRegex.containsMatchIn(it) }
-                .mapNotNull { line ->
-                    val id = idRegex.find(line)?.groupValues?.get(1)?.toIntOrNull() ?: return@mapNotNull null
-                    id to line.contains("mode=freeform")
-                }
-                .toList()
-            val best = candidates.filter { it.second }.maxByOrNull { it.first }
-                ?: candidates.maxByOrNull { it.first }
-            if (best != null) return best.first
+            val dump = backend.runShell("dumpsys activity activities | grep -F -e 'Display #' -e 'Task{'")
+            val candidates = parseDisplayTasks(dump.output, packageName)
+            val displayMatches = candidates.filter { it.displayId == preferredDisplayId }
+                .ifEmpty { candidates.filter { it.displayId < 0 } }
+                .ifEmpty { candidates }
+            val best = displayMatches.filter { it.isFreeform }.maxByOrNull { it.taskId }
+                ?: displayMatches.maxByOrNull { it.taskId }
+            if (best != null) return best.taskId
             if (attempt < attempts - 1) delay(intervalMs)
         }
         return -1
@@ -1167,9 +1341,18 @@ class FloatingWindowController(
     }
 
     /** Resolves the task (with retries, used right after launch) and applies [rect] to it. */
-    private suspend fun findAndResizeTaskViaShizuku(packageName: String, rect: Rect): Int {
+    private suspend fun findAndResizeTaskViaShizuku(
+        packageName: String,
+        rect: Rect,
+        preferredDisplayId: Int = 0
+    ): Int {
         if (backend.state.value != ShizukuConnectionState.READY_BOUND) return -1
-        val taskId = resolveTaskId(packageName, attempts = 8, intervalMs = 120L)
+        val taskId = resolveTaskId(
+            packageName = packageName,
+            attempts = 8,
+            intervalMs = 120L,
+            preferredDisplayId = preferredDisplayId
+        )
         if (taskId > 0) {
             taskIdCache[packageName] = taskId
             backend.runShell(resizeCommand(taskId, rect))
