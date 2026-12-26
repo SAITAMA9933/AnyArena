@@ -242,26 +242,32 @@ internal data class ParsedDisplayTask(
 )
 
 /**
- * Parses `dumpsys activity activities | grep -F -e 'Display #' -e 'Task{'` output into tasks
- * tagged with their enclosing `Display #<id>` (or `-1` if no display header appeared first).
+ * Parses `dumpsys activity activities | grep -F -e 'Display #' -e 'Task{' -e 'ActivityStack{'`
+ * output into tasks tagged with their display id (preferring inline `DisplayId=<id>` on
+ * Android 11 `ActivityStack{...}` lines, otherwise the enclosing `Display #<id>` header, or `-1`).
  */
 internal fun parseDisplayTasks(dumpOutput: String, packageName: String): List<ParsedDisplayTask> {
     val displayRegex = Regex("""Display #(\d+)""")
+    val inlineDisplayRegex = Regex("""\bDisplayId=(\d+)\b""")
     val pkgRegex = Regex("""[:=]${Regex.escape(packageName)}[\s}/]""")
     val idRegex = Regex("""#(\d+)""")
     var currentDisplayId = -1
     val results = mutableListOf<ParsedDisplayTask>()
     for (line in dumpOutput.lineSequence()) {
-        val displayMatch = displayRegex.find(line)
-        if (displayMatch != null && !line.contains("Task{")) {
-            currentDisplayId = displayMatch.groupValues[1].toIntOrNull() ?: currentDisplayId
+        val isTaskLine = line.contains("Task{") || line.contains("ActivityStack{")
+        if (!isTaskLine) {
+            val displayMatch = displayRegex.find(line)
+            if (displayMatch != null) {
+                currentDisplayId = displayMatch.groupValues[1].toIntOrNull() ?: currentDisplayId
+            }
             continue
         }
-        if (!line.contains("Task{") || !pkgRegex.containsMatchIn(line)) continue
+        if (!pkgRegex.containsMatchIn(line)) continue
         val taskId = idRegex.find(line)?.groupValues?.get(1)?.toIntOrNull() ?: continue
+        val displayId = inlineDisplayRegex.find(line)?.groupValues?.get(1)?.toIntOrNull() ?: currentDisplayId
         results += ParsedDisplayTask(
             taskId = taskId,
-            displayId = currentDisplayId,
+            displayId = displayId,
             isFreeform = line.contains("mode=freeform")
         )
     }
@@ -897,20 +903,36 @@ class FloatingWindowController(
                 return
             }
             stopResizeWorker(win.packageName)
+            // Stop the old Display #0 freeform task before launching onto the Virtual Display;
+            // otherwise Android reuses the freeform task with its stale Display #0 bounds, pushing
+            // the app partially or completely off the smaller Virtual Display.
+            if (backend.state.value == ShizukuConnectionState.READY_BOUND) {
+                backend.runShell("am force-stop ${win.packageName} 2>/dev/null || true")
+                delay(200L)
+            }
+            val initialStatus = if (backend.state.value == ShizukuConnectionState.READY_BOUND) {
+                "Creating VirtualDisplay surface..."
+            } else {
+                "Start Shizuku to project apps onto Virtual Display"
+            }
             _openWindows.value = _openWindows.value.map {
                 if (it.id == win.id) {
                     it.copy(
                         windowMode = FloatingWindowMode.VIRTUAL_DISPLAY,
                         taskId = -1,
                         isMinimized = false,
-                        virtualDisplayStatus = "Creating VirtualDisplay surface...",
+                        virtualDisplayStatus = initialStatus,
                         launchMethod = FreeformLaunchMethod.VIRTUAL_DISPLAY_CONTAINER
                     )
                 } else {
                     it
                 }
             }
-            _statusBanner.value = "Switched ${win.title} to Virtual Display Container"
+            _statusBanner.value = if (backend.state.value == ShizukuConnectionState.READY_BOUND) {
+                "Switched ${win.title} to Virtual Display Container"
+            } else {
+                "Start Shizuku so ${win.title} can project inside Virtual Display"
+            }
         }
     }
 
@@ -934,7 +956,9 @@ class FloatingWindowController(
     }
 
     private suspend fun removeTasksOnVirtualDisplay(packageName: String, displayId: Int) {
-        val dump = backend.runShell("dumpsys activity activities | grep -F -e 'Display #' -e 'Task{'")
+        val dump = backend.runShell(
+            "dumpsys activity activities | grep -F -e 'Display #' -e 'Task{' -e 'ActivityStack{'"
+        )
         val tasksOnDisplay = parseDisplayTasks(dump.output, packageName)
             .filter { it.displayId == displayId }
         var removedCleanly = false
@@ -1148,9 +1172,17 @@ class FloatingWindowController(
 
         // 1. Prefer Shizuku shell `am start --display <displayId>` because shell UID 2000 can embed any activity onto a VirtualDisplay
         if (backend.state.value == ShizukuConnectionState.READY_BOUND) {
-            val res = backend.runShell(
+            var res = backend.runShell(
                 "am start --display $displayId --windowingMode 1 -n $compStr 2>&1 || am start --display $displayId -n $compStr 2>&1"
             )
+            // If Android reused an existing freeform task on another display, force-stop and relaunch cleanly onto this Virtual Display.
+            if (res.output.contains("Warning: Activity not started", ignoreCase = true)) {
+                backend.runShell("am force-stop $packageName 2>/dev/null || true")
+                delay(200L)
+                res = backend.runShell(
+                    "am start --display $displayId --windowingMode 1 -n $compStr 2>&1 || am start --display $displayId -n $compStr 2>&1"
+                )
+            }
             if (res.isSuccess && !res.output.contains("SecurityException", ignoreCase = true) &&
                 !res.output.contains("Error:", ignoreCase = true)
             ) {
@@ -1321,7 +1353,9 @@ class FloatingWindowController(
     ): Int {
         if (backend.state.value != ShizukuConnectionState.READY_BOUND) return -1
         repeat(attempts.coerceAtLeast(1)) { attempt ->
-            val dump = backend.runShell("dumpsys activity activities | grep -F -e 'Display #' -e 'Task{'")
+            val dump = backend.runShell(
+            "dumpsys activity activities | grep -F -e 'Display #' -e 'Task{' -e 'ActivityStack{'"
+        )
             val candidates = parseDisplayTasks(dump.output, packageName)
             val displayMatches = candidates.filter { it.displayId == preferredDisplayId }
                 .ifEmpty { candidates.filter { it.displayId < 0 } }

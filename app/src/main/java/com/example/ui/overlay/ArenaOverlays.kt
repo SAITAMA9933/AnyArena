@@ -2686,6 +2686,45 @@ private fun VirtualDisplayWindowContainer(
                 }
             )
 
+            // Show a compact hint when Virtual Display cannot embed the app (e.g. Shizuku is stopped).
+            val vdStatus = window.virtualDisplayStatus
+            val showVdFallbackHint = !vdStatus.startsWith("Projected", ignoreCase = true) && (
+                vdStatus.contains("Shizuku", ignoreCase = true) ||
+                    vdStatus.contains("blocked", ignoreCase = true) ||
+                    vdStatus.contains("restricts", ignoreCase = true) ||
+                    vdStatus.contains("Error", ignoreCase = true)
+                )
+            if (showVdFallbackHint && !showMenu) {
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(horizontal = 16.dp)
+                        .clip(ArenaTheme.shapes.sheetShape)
+                        .background(colors.surface.copy(alpha = 0.92f))
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = vdStatus,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textPrimary,
+                        textAlign = TextAlign.Center
+                    )
+                    Button(
+                        onClick = onSwitchToTaskbarFreeform,
+                        shape = ArenaTheme.shapes.buttonShape,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        modifier = Modifier.height(30.dp)
+                    ) {
+                        Text(
+                            text = "Switch to freeform",
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    }
+                }
+            }
+
             // Slim handle: drag to move the window, tap for the compact menu.
             Box(
                 modifier = Modifier

@@ -42,4 +42,22 @@ class FloatingWindowTaskParserTest {
             parsed
         )
     }
+
+    @Test
+    fun parsesAndroid11ActivityStackWithInlineDisplayId() {
+        val dump = """
+            Display #0 (activities from top to bottom):
+                * ActivityStack{ac104d5 #3610 visible=true type=standard mode=freeform translucent=false A=10235:com.myairtelapp U=0 StackId=3610 DisplayId=8 sz=4}
+                * ActivityStack{e8913db #3611 visible=true type=standard mode=fullscreen translucent=false A=10235:com.myairtelapp U=0 StackId=3611 DisplayId=0 sz=1}
+        """.trimIndent()
+
+        val parsed = parseDisplayTasks(dump, "com.myairtelapp")
+        assertEquals(
+            listOf(
+                ParsedDisplayTask(taskId = 3610, displayId = 8, isFreeform = true),
+                ParsedDisplayTask(taskId = 3611, displayId = 0, isFreeform = false)
+            ),
+            parsed
+        )
+    }
 }
